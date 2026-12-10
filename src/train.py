@@ -29,6 +29,7 @@ HYPERPARAMS = {
     "warmup_epochs": 30,
     "batch_size": 1024,
     "num_hops": 1,
+    "jk_mode": "cat",
 }
 
 
@@ -44,8 +45,9 @@ class AsymmetricFocalLoss(nn.Module):
     def forward(self, logits, targets):
         targets = targets.float()
 
-        probs = torch.sigmoid(logits[:, 1])
-        probs_bg = torch.sigmoid(-logits[:, 1])
+        z = logits[:, 1] - logits[:, 0]
+        probs = torch.sigmoid(z)
+        probs_bg = torch.sigmoid(-z)
 
         if self.clip is not None:
             probs_bg = (probs_bg + self.clip).clamp(max=1.0)
@@ -192,16 +194,18 @@ def _collect_probs(model, data_cpu, eval_nodes, device, threshold, batch_size, n
     return y_true, y_prob, y_pred
 
 
-def train_model(data, device="cpu"):
+def train_model(data, device="cpu", epochs=None, patience=None, batch_size=None, jk_mode=None):
     config.ensure_dirs()
 
     resolved_device = _resolve_device(device)
+    resolved_jk_mode = str(HYPERPARAMS.get("jk_mode", "cat") if jk_mode is None else jk_mode)
 
     model = AMLDetector(
         num_features=data.x.shape[1],
         hidden_dim=HYPERPARAMS["hidden_dim"],
         heads=HYPERPARAMS["heads"],
         dropout=HYPERPARAMS["dropout"],
+        jk_mode=resolved_jk_mode,
     ).to(resolved_device)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -222,7 +226,7 @@ def train_model(data, device="cpu"):
     val_nodes = torch.where(labeled_val)[0]
     test_nodes = torch.where(labeled_test)[0]
 
-    batch_size = int(HYPERPARAMS["batch_size"])
+    batch_size = int(HYPERPARAMS["batch_size"] if batch_size is None else batch_size)
     num_hops = int(HYPERPARAMS["num_hops"])
 
     optimizer = torch.optim.AdamW(
@@ -231,8 +235,9 @@ def train_model(data, device="cpu"):
         weight_decay=HYPERPARAMS["weight_decay"],
     )
 
-    total_epochs = min(int(HYPERPARAMS["epochs"]), 100)
-    warmup_epochs = int(HYPERPARAMS["warmup_epochs"])
+    total_epochs = min(int(HYPERPARAMS["epochs"]), 100) if epochs is None else int(epochs)
+    patience_limit = int(HYPERPARAMS["patience"] if patience is None else patience)
+    warmup_epochs = min(int(HYPERPARAMS["warmup_epochs"]), max(1, total_epochs // 3))
 
     def lr_lambda(epoch_idx):
         step = epoch_idx + 1
@@ -267,6 +272,8 @@ def train_model(data, device="cpu"):
     for epoch in range(1, total_epochs + 1):
         model.train()
         batch_losses = []
+        train_true_batches = []
+        train_pred_batches = []
 
         for seed_nodes in _iter_seed_batches(train_nodes, batch_size=batch_size, shuffle=True):
             x, edge_index, edge_attr, mapping, y_seed = _extract_subgraph_batch(data_cpu, seed_nodes, num_hops)
@@ -281,25 +288,26 @@ def train_model(data, device="cpu"):
             optimizer.zero_grad()
 
             logits = model(x, edge_index, edge_attr=edge_attr)
-            loss = loss_fn(logits[mapping], y_seed)
+            seed_logits = logits[mapping]
+            loss = loss_fn(seed_logits, y_seed)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), HYPERPARAMS["grad_clip"])
             optimizer.step()
 
             batch_losses.append(float(loss.item()))
+            with torch.no_grad():
+                probs_batch = torch.softmax(seed_logits, dim=1)[:, 1]
+                train_true_batches.append(y_seed.detach().cpu().numpy())
+                train_pred_batches.append((probs_batch >= HYPERPARAMS["threshold"]).long().detach().cpu().numpy())
 
         scheduler.step()
 
-        train_true, train_prob, train_pred = _collect_probs(
-            model,
-            data_cpu,
-            train_nodes,
-            resolved_device,
-            threshold=HYPERPARAMS["threshold"],
-            batch_size=batch_size,
-            num_hops=num_hops,
-        )
-        train_f1 = float(f1_score(train_true, train_pred, zero_division=0)) if train_true.size else 0.0
+        if train_true_batches:
+            train_true = np.concatenate(train_true_batches)
+            train_pred = np.concatenate(train_pred_batches)
+            train_f1 = float(f1_score(train_true, train_pred, zero_division=0))
+        else:
+            train_f1 = 0.0
 
         val_true, val_prob, val_pred = _collect_probs(
             model,
@@ -347,7 +355,7 @@ def train_model(data, device="cpu"):
                 float(optimizer.param_groups[0]["lr"]),
             )
 
-        if patience_count >= HYPERPARAMS["patience"]:
+        if patience_count >= patience_limit:
             logger.info("Early stopping triggered at epoch %d", epoch)
             break
 
@@ -402,20 +410,24 @@ def train_model(data, device="cpu"):
     return model, history
 
 
-def get_gnn_predictions(model, data, device="cpu"):
+def get_gnn_predictions(model, data, device="cpu", batch_size=None, node_mask=None):
     resolved_device = _resolve_device(device)
     model = model.to(resolved_device)
     model.eval()
 
     data_cpu = data.cpu()
-    all_nodes = torch.arange(data_cpu.num_nodes)
-    batch_size = int(HYPERPARAMS["batch_size"])
+    if node_mask is not None:
+        mask_cpu = node_mask.detach().cpu().bool()
+        target_nodes = torch.where(mask_cpu)[0]
+    else:
+        target_nodes = torch.arange(data_cpu.num_nodes)
+    bs = int(HYPERPARAMS["batch_size"] if batch_size is None else batch_size)
     num_hops = int(HYPERPARAMS["num_hops"])
 
     prob_accum = torch.zeros(data_cpu.num_nodes, 2, dtype=torch.float32)
 
     with torch.no_grad():
-        for seed_nodes in _iter_seed_batches(all_nodes, batch_size=batch_size, shuffle=False):
+        for seed_nodes in _iter_seed_batches(target_nodes, batch_size=bs, shuffle=False):
             x, edge_index, edge_attr, mapping, _ = _extract_subgraph_batch(data_cpu, seed_nodes, num_hops)
             x = x.to(resolved_device)
             edge_index = edge_index.to(resolved_device)
@@ -426,6 +438,9 @@ def get_gnn_predictions(model, data, device="cpu"):
             logits = model(x, edge_index, edge_attr=edge_attr)
             probs = torch.softmax(logits[mapping], dim=1).detach().cpu()
             prob_accum[seed_nodes] = probs
+
+    if resolved_device.type == "cuda":
+        torch.cuda.empty_cache()
 
     preds = prob_accum.argmax(dim=1)
     return preds, prob_accum

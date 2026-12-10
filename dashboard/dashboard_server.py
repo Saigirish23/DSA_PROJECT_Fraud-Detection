@@ -8,6 +8,8 @@ app = Flask(__name__, static_folder="static")
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 FEATURES_PATH = os.path.join(BASE, "data", "processed", "node_features.csv")
+GROUND_TRUTH_LABELS_PATH = os.path.join(BASE, "data", "processed", "ground_truth_labels.csv")
+HEURISTIC_LABELS_PATH = os.path.join(BASE, "data", "processed", "heuristic_labels.csv")
 LABELS_PATH = os.path.join(BASE, "data", "processed", "labels.csv")
 METRICS_PATH = os.path.join(BASE, "outputs", "results", "final_metrics.csv")
 PREDICTIONS_PATH = os.path.join(BASE, "outputs", "results", "node_predictions.csv")
@@ -120,18 +122,54 @@ def get_feature_metadata():
 
 @app.route("/api/labels")
 def get_labels():
-    try:
-        df = pd.read_csv(LABELS_PATH)
-        candidates = [c for c in df.columns if "fraud" in c.lower() or "label" in c.lower()]
-        if not candidates:
-            return jsonify({"fraud": 0, "normal": 0})
+    source = (request.args.get("source") or "auto").strip().lower()
+    if source == "heuristic":
+        candidate_paths = [("heuristic", HEURISTIC_LABELS_PATH), ("legacy", LABELS_PATH)]
+    elif source == "ground_truth":
+        candidate_paths = [("ground_truth", GROUND_TRUTH_LABELS_PATH), ("legacy", LABELS_PATH)]
+    else:
+        candidate_paths = [
+            ("ground_truth", GROUND_TRUTH_LABELS_PATH),
+            ("heuristic", HEURISTIC_LABELS_PATH),
+            ("legacy", LABELS_PATH),
+        ]
 
-        col = candidates[-1]
-        counts = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int).value_counts().to_dict()
-        return jsonify({"fraud": int(counts.get(1, 0)), "normal": int(counts.get(0, 0))})
+    chosen_source = "none"
+    chosen_path = None
+    for src_name, path in candidate_paths:
+        if os.path.exists(path):
+            chosen_source = src_name
+            chosen_path = path
+            break
+
+    if chosen_path is None:
+        return jsonify({"fraud": 0, "normal": 0, "unknown": 0, "source": chosen_source})
+
+    try:
+        df = pd.read_csv(chosen_path)
+        if chosen_source == "heuristic" and "heuristic_label" in df.columns:
+            col = "heuristic_label"
+        elif "is_fraud" in df.columns:
+            col = "is_fraud"
+        else:
+            candidates = [c for c in df.columns if "fraud" in c.lower() or "label" in c.lower()]
+            if not candidates:
+                return jsonify({"fraud": 0, "normal": 0, "unknown": 0, "source": chosen_source})
+            col = candidates[-1]
+
+        vals = pd.to_numeric(df[col], errors="coerce").fillna(-1).astype(int)
+        counts = vals.value_counts().to_dict()
+        return jsonify(
+            {
+                "fraud": int(counts.get(1, 0)),
+                "normal": int(counts.get(0, 0)),
+                "unknown": int(counts.get(-1, 0)),
+                "source": chosen_source,
+            }
+        )
     except Exception as e:
-        logger.warning("Failed to load labels: %s", str(e))
-        return jsonify({"fraud": 0, "normal": 0})
+        logger.warning("Failed to load labels from %s: %s", chosen_path, str(e))
+        return jsonify({"fraud": 0, "normal": 0, "unknown": 0, "source": chosen_source})
 
 
 @app.route("/api/predictions")

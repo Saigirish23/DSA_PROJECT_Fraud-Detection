@@ -4,10 +4,10 @@ import os
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.preprocessing import RobustScaler
 from torch_geometric.data import Data
 
 import config
+from src.splits import compute_canonical_splits, scale_features_train_only, to_torch_masks
 
 
 def load_elliptic_full():
@@ -40,30 +40,16 @@ def load_elliptic_full():
     feat_cols = ["time_step"] + [f"f_{i}" for i in range(feature_dim)]
     x_np = df[feat_cols].values.astype(np.float32)
 
-    time_np = pd.to_numeric(df["time_step"], errors="coerce").fillna(-1).astype(int).values
+    time_np = pd.to_numeric(df["time_step"], errors="coerce").fillna(-1).astype(np.int64).values
     label_np = df["label"].values.astype(np.int64)
-    labeled = label_np >= 0
 
-    train_mask_np = labeled & (time_np <= 27)
-    val_mask_np = labeled & (time_np >= 28) & (time_np <= 34)
-    test_mask_np = labeled & (time_np >= 35)
-
-    train_idx = np.where(train_mask_np)[0]
-    val_idx = np.where(val_mask_np)[0]
-    test_idx = np.where(test_mask_np)[0]
-
-    if train_idx.size == 0 or val_idx.size == 0 or test_idx.size == 0:
-        raise ValueError(
-            "Time-based split is empty in one or more partitions: "
-            f"train={train_idx.size}, val={val_idx.size}, test={test_idx.size}"
-        )
-
-    scaler = RobustScaler()
-    x_np[train_idx] = scaler.fit_transform(x_np[train_idx])
-    x_np[val_idx] = scaler.transform(x_np[val_idx])
-    x_np[test_idx] = scaler.transform(x_np[test_idx])
-    x_np = np.nan_to_num(x_np, nan=0.0, posinf=3.0, neginf=-3.0)
-    x_np = np.clip(x_np, -10.0, 10.0)
+    train_mask_np, val_mask_np, test_mask_np, _ = compute_canonical_splits(
+        time_np,
+        label_np,
+        random_seed=config.RANDOM_SEED,
+        allow_stratified_fallback=False,
+    )
+    x_np, scaler = scale_features_train_only(x_np, train_mask_np)
 
     src_ids = edges_df.iloc[:, 0].astype(str).values
     dst_ids = edges_df.iloc[:, 1].astype(str).values
@@ -107,12 +93,12 @@ def load_elliptic_full():
     y = torch.tensor(label_np, dtype=torch.long)
 
     data = Data(x=x, edge_index=edge_index, edge_attr=edge_attr, y=y)
-    data.train_mask = torch.zeros(n_nodes, dtype=torch.bool)
-    data.val_mask = torch.zeros(n_nodes, dtype=torch.bool)
-    data.test_mask = torch.zeros(n_nodes, dtype=torch.bool)
-    data.train_mask[train_idx] = True
-    data.val_mask[val_idx] = True
-    data.test_mask[test_idx] = True
+    train_mask, val_mask, test_mask = to_torch_masks(train_mask_np, val_mask_np, test_mask_np)
+    data.train_mask = train_mask
+    data.val_mask = val_mask
+    data.test_mask = test_mask
+    data.labeled_mask = torch.tensor(label_np >= 0, dtype=torch.bool)
+    data.time_step = torch.tensor(time_np, dtype=torch.long)
     data.tx_ids = tx_ids
 
     return data, scaler, feat_cols

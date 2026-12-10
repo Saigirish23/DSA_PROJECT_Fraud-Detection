@@ -4,14 +4,15 @@ import os
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
 from torch_geometric.data import Data
 
 import config
+from src.splits import compute_canonical_splits, scale_features_train_only, to_torch_masks
 
 
 def _stratified_split_indices(labeled_idx, y_labeled):
+    from sklearn.model_selection import train_test_split
+
     train_idx, temp_idx, y_train, y_temp = train_test_split(
         labeled_idx,
         y_labeled,
@@ -72,26 +73,32 @@ def load_bitcoin_dataset():
     edge_index = torch.tensor([src_list, dst_list], dtype=torch.long)
     print(f"  Valid edges in graph: {edge_index.shape[1]}")
 
-    y = torch.tensor(merged["label"].values, dtype=torch.long)
+    y_np = merged["label"].values.astype(np.int64)
+    y = torch.tensor(y_np, dtype=torch.long)
+    time_np = pd.to_numeric(merged["time_step"], errors="coerce").fillna(-1).astype(np.int64).to_numpy()
 
-    labeled_idx = np.where(merged["label"].values >= 0)[0]
-    y_labeled = merged["label"].values[labeled_idx]
-    train_idx, val_idx, test_idx = _stratified_split_indices(labeled_idx, y_labeled)
-
-    scaler = StandardScaler()
-    X[train_idx] = scaler.fit_transform(X[train_idx])
-    X[val_idx] = scaler.transform(X[val_idx])
-    X[test_idx] = scaler.transform(X[test_idx])
-    X = np.nan_to_num(X, nan=0.0, posinf=1.0, neginf=0.0)
+    train_mask_np, val_mask_np, test_mask_np, _ = compute_canonical_splits(
+        time_np,
+        y_np,
+        random_seed=config.RANDOM_SEED,
+        allow_stratified_fallback=False,
+    )
+    X, scaler = scale_features_train_only(X, train_mask_np)
     x = torch.tensor(X, dtype=torch.float32)
 
-    data = Data(x=x, edge_index=edge_index, y=y)
-    data.train_mask = torch.zeros(n_nodes, dtype=torch.bool)
-    data.val_mask = torch.zeros(n_nodes, dtype=torch.bool)
-    data.test_mask = torch.zeros(n_nodes, dtype=torch.bool)
-    data.train_mask[train_idx] = True
-    data.val_mask[val_idx] = True
-    data.test_mask[test_idx] = True
+    train_mask, val_mask, test_mask = to_torch_masks(train_mask_np, val_mask_np, test_mask_np)
+    data = Data(
+        x=x,
+        edge_index=edge_index,
+        y=y,
+        train_mask=train_mask,
+        val_mask=val_mask,
+        test_mask=test_mask,
+        labeled_mask=torch.tensor(y_np >= 0, dtype=torch.bool),
+        time_step=torch.tensor(time_np, dtype=torch.long),
+    )
+
+    y_labeled = y_np[y_np >= 0]
 
     fraud_ratio = y_labeled.mean() if len(y_labeled) else 0.0
     print(f"  Fraud ratio in labeled set: {fraud_ratio:.2%}")

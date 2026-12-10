@@ -10,30 +10,40 @@ import config
 from src.data_loader import load_data, build_graph, build_pyg_data, set_seeds
 from src.features import compute_all_features
 from src.train import train_model, get_gnn_predictions
-from sklearn.metrics import accuracy_score, f1_score, roc_auc_score, confusion_matrix, precision_score, recall_score
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 
 def export_artifacts(model, history, data, device, node_to_idx):
     config.ensure_dirs()
     
+    n_epochs = len(history.get('loss', []))
     history_df = pd.DataFrame({
-        'epoch': list(range(1, len(history['train_loss']) + 1)),
-        'train_loss': history['train_loss'],
-        'train_acc': history['train_acc'],
-        'val_acc': history['val_acc'],
-        'val_f1': history['val_f1'],
-        'test_acc': history['test_acc'],
-        'test_f1': history['test_f1'],
+        'epoch': list(range(1, n_epochs + 1)),
+        'loss': history.get('loss', []),
+        'train_f1': history.get('train_f1', []),
+        'val_f1': history.get('val_f1', []),
+        'val_pr_auc': history.get('val_pr_auc', []),
+        'val_roc_auc': history.get('val_roc_auc', []),
+        'lr': history.get('lr', []),
     })
     history_path = os.path.join(config.RESULTS_DIR, 'training_history.csv')
     history_df.to_csv(history_path, index=False)
     print(f"      ✓ Training history exported to {history_path}")
     
-    preds, probs = get_gnn_predictions(model, data, device)
+    _, probs = get_gnn_predictions(model, data, device)
+    best_threshold = float(history.get('best_threshold', 0.5))
     labeled_mask = (data.y >= 0).cpu().numpy()
     test_mask = data.test_mask.cpu().numpy() & labeled_mask
     test_y = data.y.cpu().numpy()[test_mask]
-    test_pred = preds.numpy()[test_mask]
     test_probs = probs.numpy()[test_mask, 1]
+    test_pred = (test_probs >= best_threshold).astype(int)
     
     acc = accuracy_score(test_y, test_pred)
     prec = precision_score(test_y, test_pred, zero_division=0)
@@ -42,15 +52,19 @@ def export_artifacts(model, history, data, device, node_to_idx):
     
     try:
         auc = roc_auc_score(test_y, test_probs)
-    except:
+    except ValueError:
         auc = 0.0
+    try:
+        pr_auc = average_precision_score(test_y, test_probs)
+    except ValueError:
+        pr_auc = 0.0
     
     cm = confusion_matrix(test_y, test_pred)
     tn, fp, fn, tp = cm.ravel() if cm.size == 4 else (0, 0, 0, 0)
     
     metrics_df = pd.DataFrame({
-        'metric': ['accuracy', 'precision', 'recall', 'f1', 'roc_auc', 'true_negatives', 'false_positives', 'false_negatives', 'true_positives'],
-        'value': [acc, prec, rec, f1, auc, tn, fp, fn, tp],
+        'metric': ['accuracy', 'precision', 'recall', 'f1', 'roc_auc', 'pr_auc', 'true_negatives', 'false_positives', 'false_negatives', 'true_positives'],
+        'value': [acc, prec, rec, f1, auc, pr_auc, tn, fp, fn, tp],
     })
     metrics_path = os.path.join(config.RESULTS_DIR, 'final_metrics.csv')
     metrics_df.to_csv(metrics_path, index=False)
@@ -58,8 +72,8 @@ def export_artifacts(model, history, data, device, node_to_idx):
     
     idx_to_node = {v: k for k, v in node_to_idx.items()}
     all_y = data.y.cpu().numpy()
-    all_pred = preds.numpy()
     all_probs = probs.numpy()
+    all_pred = (all_probs[:, 1] >= best_threshold).astype(int)
     
     nodes = [idx_to_node.get(i, str(i)) for i in range(len(all_y))]
     
@@ -98,8 +112,8 @@ def main():
     print("\n[4/5] Building PyTorch Geometric data structure...")
     data, scaler, node_to_idx = build_pyg_data(G, features_df)
     print(f"      ✓ PyG Data ready")
-    print(f"        - Nodes: {data.num_nodes()}")
-    print(f"        - Edges: {data.num_edges()}")
+    print(f"        - Nodes: {data.num_nodes}")
+    print(f"        - Edges: {data.num_edges}")
     print(f"        - Features: {data.x.shape[1]}")
     print(f"        - Train/Val/Test: {data.train_mask.sum()}/{data.val_mask.sum()}/{data.test_mask.sum()}")
     labeled_mask = data.y >= 0
@@ -135,11 +149,12 @@ def main():
     print(f"     True Positives:  {tp}")
 
     print(f"\n  📈 TRAINING HISTORY (last 5 epochs):")
-    n_epochs = len(history['test_f1'])
+    n_epochs = len(history.get('loss', []))
     for i in range(max(0, n_epochs-5), n_epochs):
-        print(f"     Epoch {i+1}: Loss={history['train_loss'][i]:.4f}, "
-              f"Train Acc={history['train_acc'][i]:.4f}, "
-              f"Test F1={history['test_f1'][i]:.4f}")
+        print(f"     Epoch {i+1}: Loss={history['loss'][i]:.4f}, "
+              f"Train F1={history['train_f1'][i]:.4f}, "
+              f"Val F1={history['val_f1'][i]:.4f}, "
+              f"Val PR-AUC={history['val_pr_auc'][i]:.4f}")
 
     print("\n" + "="*70)
     print(f"  ✅ Model saved to {config.BEST_MODEL_PATH}")

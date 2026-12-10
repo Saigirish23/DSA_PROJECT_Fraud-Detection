@@ -17,7 +17,9 @@ MODELS_DIR = os.path.join(PROJECT_ROOT, "models")
 RAW_TRANSACTIONS_PATH = os.path.join(RAW_DATA_DIR, "transactions.csv")
 ACCOUNT_GROUND_TRUTH_PATH = os.path.join(RAW_DATA_DIR, "account_ground_truth.csv")
 NODE_FEATURES_PATH = os.path.join(PROCESSED_DATA_DIR, "node_features.csv")
-LABELS_PATH = os.path.join(PROCESSED_DATA_DIR, "labels.csv")
+GROUND_TRUTH_LABELS_PATH = os.path.join(PROCESSED_DATA_DIR, "ground_truth_labels.csv")
+HEURISTIC_LABELS_PATH = os.path.join(PROCESSED_DATA_DIR, "heuristic_labels.csv")
+LABELS_PATH = GROUND_TRUTH_LABELS_PATH
 BEST_MODEL_PATH = os.path.join(MODELS_DIR, "best_gcn.pt")
 
 RAW_DIR = RAW_DATA_DIR

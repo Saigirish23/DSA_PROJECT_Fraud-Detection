@@ -8,11 +8,10 @@ import numpy as np
 import pandas as pd
 
 import config
+from src.dynamic_graph import CANONICAL_FEATURE_COLUMNS
 
 logger = config.setup_logging(__name__)
 
-
-CANONICAL_FEATURE_COLUMNS = ["degree", "in_degree", "out_degree", "clustering", "pagerank", "recent_transaction_sum"]
 FULL_FEATURE_COLUMNS = [
     "degree",
     "in_degree",

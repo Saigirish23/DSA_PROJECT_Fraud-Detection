@@ -66,8 +66,8 @@ def generate_heuristic_labels(scored_df, threshold=None):
 
     labels_df = df[["node_id", "fraud_score", "heuristic_label"]].copy()
     config.ensure_dirs()
-    labels_df.to_csv(config.LABELS_PATH, index=False)
-    logger.info("  Saved labels to %s", config.LABELS_PATH)
+    labels_df.to_csv(config.HEURISTIC_LABELS_PATH, index=False)
+    logger.info("  Saved heuristic labels to %s", config.HEURISTIC_LABELS_PATH)
 
     return labels_df
 

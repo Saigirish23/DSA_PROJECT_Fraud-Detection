@@ -19,6 +19,7 @@ class AMLDetector(nn.Module):
         heads=4,
         dropout=0.35,
         edge_dim=32,
+        jk_mode="lstm",
     ):
         super().__init__()
 
@@ -27,6 +28,7 @@ class AMLDetector(nn.Module):
         self.heads = int(heads)
         self.dropout = float(dropout)
         self.edge_dim = int(edge_dim)
+        self.jk_mode = str(jk_mode)
 
         self.input_proj = nn.Sequential(
             nn.Linear(num_features, 256),
@@ -73,8 +75,12 @@ class AMLDetector(nn.Module):
         )
         self.bn3 = nn.BatchNorm1d(self.hidden_dim * self.heads)
 
-        self.jk = JumpingKnowledge(mode="lstm", channels=self.hidden_dim * self.heads, num_layers=3)
-        self.jk_proj = nn.Linear(self.hidden_dim * self.heads, self.hidden_dim)
+        if self.jk_mode == "cat":
+            self.jk = JumpingKnowledge(mode="cat")
+            self.jk_proj = nn.Linear(3 * self.hidden_dim * self.heads, self.hidden_dim)
+        else:
+            self.jk = JumpingKnowledge(mode=self.jk_mode, channels=self.hidden_dim * self.heads, num_layers=3)
+            self.jk_proj = nn.Linear(self.hidden_dim * self.heads, self.hidden_dim)
 
         self.classifier = nn.Sequential(
             nn.Linear(self.hidden_dim, 64),

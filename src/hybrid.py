@@ -3,11 +3,16 @@ import numpy as np
 import pandas as pd
 import torch
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score, average_precision_score
-from sklearn.preprocessing import StandardScaler
 
 import config
 from src.gnn_model import FraudGCN
 from src.data_loader import set_seeds
+from src.splits import (
+    compute_canonical_splits,
+    scale_features_train_only,
+    to_torch_masks,
+    verify_no_split_overlap,
+)
 
 logger = config.setup_logging(__name__)
 
@@ -39,100 +44,137 @@ def _verify_labels_are_ground_truth(data):
     return True
 
 
-def strategy_a_feature_augmentation(G, features_df, labels_series, fraud_scores, device="cpu"):
+def strategy_a_feature_augmentation(
+    G,
+    features_df,
+    labels_series,
+    fraud_scores,
+    device="cpu",
+    data=None,
+    train_mask=None,
+    val_mask=None,
+    test_mask=None,
+    time_step=None,
+    seed=None,
+    epochs=None,
+    patience=None,
+    batch_size=None,
+    jk_mode=None,
+):
     from torch_geometric.data import Data
-    from sklearn.model_selection import train_test_split
     from src.train import train_model, get_gnn_predictions
 
     logger.info("=" * 60)
     logger.info("Strategy A: Feature Augmentation (heuristic score as input feature)")
     logger.info("=" * 60)
 
-    set_seeds()
+    set_seeds(seed)
 
     nodes = sorted(G.nodes())
+    node_strs = [str(n) for n in nodes]
     node_to_idx = {node: idx for idx, node in enumerate(nodes)}
     num_nodes = len(nodes)
 
     feature_cols = [col for col in features_df.columns if col != "node_id"]
     num_original_features = len(feature_cols)
 
-    feature_matrix = np.zeros((num_nodes, num_original_features + 1), dtype=np.float32)
-
     features_work = features_df.copy()
     features_work["node_id"] = features_work["node_id"].astype(str)
+    work_indexed = features_work.drop_duplicates(subset=["node_id"]).set_index("node_id")
+    aligned = work_indexed.reindex(node_strs)[feature_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0)
 
-    for _, row in features_work.iterrows():
-        node_id = str(row["node_id"])
-        if node_id in node_to_idx:
-            idx = node_to_idx[node_id]
-            feature_matrix[idx, :num_original_features] = [row[col] for col in feature_cols]
-            feature_matrix[idx, -1] = fraud_scores.get(node_id, 0.0)
-
-    edge_list = []
-    for u, v in G.edges():
-        if u in node_to_idx and v in node_to_idx:
-            edge_list.append([node_to_idx[u], node_to_idx[v]])
-    edge_index = torch.tensor(edge_list, dtype=torch.long).t().contiguous()
-
-    y = torch.full((num_nodes,), -1, dtype=torch.long)
-    for node_id, label in labels_series.items():
-        node_key = str(node_id)
-        if node_key in node_to_idx:
-            y[node_to_idx[node_key]] = int(label)
-
-    labeled_mask = y != -1
-    labeled_idx = np.where(labeled_mask.numpy())[0]
-    if len(labeled_idx) < 3:
-        raise ValueError("Not enough labeled nodes to run Strategy A split")
-
-    indices = labeled_idx
-    stratify_targets = y.numpy()[indices]
-    stratify_targets = stratify_targets if len(np.unique(stratify_targets)) > 1 else None
-    train_idx, test_idx = train_test_split(
-        indices,
-        test_size=0.3,
-        stratify=stratify_targets,
-        random_state=config.RANDOM_SEED,
+    feature_matrix = np.zeros((num_nodes, num_original_features + 1), dtype=np.float32)
+    feature_matrix[:, :num_original_features] = aligned.to_numpy(dtype=np.float32)
+    feature_matrix[:, -1] = np.array(
+        [float(fraud_scores.get(n, fraud_scores.get(str(n), 0.0))) for n in nodes],
+        dtype=np.float32,
     )
 
-    train_labels = y.numpy()[train_idx]
-    stratify_train = train_labels if len(np.unique(train_labels)) > 1 else None
-    tr_rel_idx, val_rel_idx = train_test_split(
-        np.arange(len(train_idx)),
-        test_size=0.2,
-        stratify=stratify_train,
-        random_state=config.RANDOM_SEED,
-    )
-    val_idx = train_idx[val_rel_idx]
-    train_idx = train_idx[tr_rel_idx]
+    if data is not None and getattr(data, "y", None) is not None and data.num_nodes == num_nodes:
+        y = data.y.detach().cpu().clone().long()
+        edge_index = data.edge_index.detach().cpu().clone()
+        edge_attr = getattr(data, "edge_attr", None)
+        if edge_attr is not None:
+            edge_attr = edge_attr.detach().cpu().clone()
+    else:
+        edge_list = []
+        for u, v in G.edges():
+            if u in node_to_idx and v in node_to_idx:
+                edge_list.append([node_to_idx[u], node_to_idx[v]])
+        edge_index = (
+            torch.tensor(edge_list, dtype=torch.long).t().contiguous()
+            if edge_list
+            else torch.empty((2, 0), dtype=torch.long)
+        )
+        edge_attr = None
 
-    scaler = StandardScaler()
-    train_mask_np = np.zeros(num_nodes, dtype=bool)
-    train_mask_np[train_idx] = True
-    feature_matrix = np.nan_to_num(feature_matrix, nan=0.0, posinf=1.0, neginf=0.0)
-    feature_matrix[train_mask_np] = scaler.fit_transform(feature_matrix[train_mask_np])
-    feature_matrix[~train_mask_np] = scaler.transform(feature_matrix[~train_mask_np])
-    feature_matrix = np.nan_to_num(feature_matrix, nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
+        y = torch.full((num_nodes,), -1, dtype=torch.long)
+        for node_id, label in labels_series.items():
+            node_key = str(node_id)
+            if node_key in node_to_idx:
+                y[node_to_idx[node_key]] = int(label)
 
+    y_np = y.numpy()
+    if train_mask is not None and val_mask is not None and test_mask is not None:
+        train_mask_np = np.asarray(train_mask.detach().cpu().numpy() if isinstance(train_mask, torch.Tensor) else train_mask, dtype=bool)
+        val_mask_np = np.asarray(val_mask.detach().cpu().numpy() if isinstance(val_mask, torch.Tensor) else val_mask, dtype=bool)
+        test_mask_np = np.asarray(test_mask.detach().cpu().numpy() if isinstance(test_mask, torch.Tensor) else test_mask, dtype=bool)
+    elif data is not None and hasattr(data, "train_mask") and hasattr(data, "val_mask") and hasattr(data, "test_mask"):
+        train_mask_np = data.train_mask.detach().cpu().numpy().astype(bool)
+        val_mask_np = data.val_mask.detach().cpu().numpy().astype(bool)
+        test_mask_np = data.test_mask.detach().cpu().numpy().astype(bool)
+    else:
+        ts_np = None
+        if time_step is not None:
+            ts_np = np.asarray(time_step.detach().cpu().numpy() if isinstance(time_step, torch.Tensor) else time_step)
+        elif data is not None and hasattr(data, "time_step"):
+            ts_np = data.time_step.detach().cpu().numpy()
+        train_mask_np, val_mask_np, test_mask_np, _ = compute_canonical_splits(
+            ts_np,
+            y_np,
+            random_seed=config.RANDOM_SEED if seed is None else int(seed),
+            allow_stratified_fallback=True,
+        )
+
+    verify_no_split_overlap(train_mask_np, val_mask_np, test_mask_np, y_np)
+
+    feature_matrix, _ = scale_features_train_only(feature_matrix, train_mask_np)
     x = torch.tensor(feature_matrix, dtype=torch.float32)
     logger.info("  Augmented feature matrix: %s (original + heuristic_score)", x.shape)
 
-    train_mask = torch.zeros(num_nodes, dtype=torch.bool)
-    val_mask = torch.zeros(num_nodes, dtype=torch.bool)
-    test_mask = torch.zeros(num_nodes, dtype=torch.bool)
-    train_mask[train_idx] = True
-    val_mask[val_idx] = True
-    test_mask[test_idx] = True
+    train_mask_t, val_mask_t, test_mask_t = to_torch_masks(train_mask_np, val_mask_np, test_mask_np)
 
-    data = Data(x=x, edge_index=edge_index, y=y,
-                train_mask=train_mask, val_mask=val_mask, test_mask=test_mask)
+    aug_data = Data(
+        x=x,
+        edge_index=edge_index,
+        edge_attr=edge_attr,
+        y=y,
+        train_mask=train_mask_t,
+        val_mask=val_mask_t,
+        test_mask=test_mask_t,
+    )
 
-    model, history = train_model(data, device=device)
-    preds, probs = get_gnn_predictions(model, data, device=device)
+    model, history = train_model(
+        aug_data,
+        device=device,
+        epochs=epochs,
+        patience=patience,
+        batch_size=batch_size,
+        jk_mode=jk_mode,
+    )
+    eval_nodes_mask = (aug_data.val_mask | aug_data.test_mask) & (aug_data.y != -1)
+    _, probs = get_gnn_predictions(
+        model,
+        aug_data,
+        device=device,
+        batch_size=batch_size,
+        node_mask=eval_nodes_mask,
+    )
+    best_threshold = float(history.get("best_threshold", 0.5))
+    preds = (probs[:, 1] >= best_threshold).long()
 
-    test_eval_mask = (data.test_mask & (data.y != -1)).cpu().numpy()
-    y_true = y.cpu().numpy()[test_eval_mask]
+    test_eval_mask = (aug_data.test_mask & (aug_data.y != -1)).cpu().numpy()
+    y_true = y_np[test_eval_mask]
     y_pred = preds.cpu().numpy()[test_eval_mask]
     y_prob = probs.cpu().numpy()[test_eval_mask, 1]
 
@@ -143,16 +185,18 @@ def strategy_a_feature_augmentation(G, features_df, labels_series, fraud_scores,
         "f1": f1_score(y_true, y_pred, zero_division=0),
         "roc_auc": _safe_roc_auc(y_true, y_prob),
         "pr_auc": _safe_pr_auc(y_true, y_prob),
+        "threshold": best_threshold,
     }
 
-    logger.info("  Strategy A Results:")
+    logger.info("  Strategy A Results (thr=%.2f):", best_threshold)
     for k, v in metrics.items():
-        logger.info("    %-12s: %.4f", k.capitalize(), v)
+        if k != "threshold":
+            logger.info("    %-12s: %.4f", k.capitalize(), v)
 
     return preds, probs, metrics, model, history
 
 
-def strategy_b_late_fusion(gnn_probs, heuristic_scores, labels, val_mask, test_mask):
+def strategy_b_late_fusion(gnn_probs, heuristic_scores, labels, val_mask, test_mask, train_mask=None):
     logger.info("=" * 60)
     logger.info("Strategy B: Late Fusion (sweep α from 0.0 to 1.0)")
     logger.info("=" * 60)
@@ -172,11 +216,21 @@ def strategy_b_late_fusion(gnn_probs, heuristic_scores, labels, val_mask, test_m
 
     gnn_fraud_prob = gnn_probs[:, 1].detach().cpu().numpy()
 
-    h_min, h_max = h_scores.min(), h_scores.max()
-    if h_max > h_min:
-        h_scores_norm = (h_scores - h_min) / (h_max - h_min)
+    if train_mask is not None:
+        ref_mask = np.asarray(
+            train_mask.detach().cpu().numpy() if isinstance(train_mask, torch.Tensor) else train_mask,
+            dtype=bool,
+        )
+        ref_scores = h_scores[ref_mask] if ref_mask.any() else h_scores
     else:
-        h_scores_norm = h_scores
+        val_ref = val_mask.detach().cpu().numpy() & labeled_mask_np
+        ref_scores = h_scores[val_ref] if val_ref.any() else h_scores
+
+    h_min, h_max = float(ref_scores.min()), float(ref_scores.max())
+    if h_max > h_min:
+        h_scores_norm = np.clip((h_scores - h_min) / (h_max - h_min), 0.0, 1.0)
+    else:
+        h_scores_norm = np.zeros_like(h_scores, dtype=np.float32)
 
     val_mask_np = val_mask.detach().cpu().numpy()
     test_mask_np = test_mask.detach().cpu().numpy()
@@ -271,8 +325,8 @@ def strategy_b_late_fusion(gnn_probs, heuristic_scores, labels, val_mask, test_m
     return best_alpha, best_threshold, best_metrics, results_df
 
 
-def run_hybrid_comparison(G, features_df, labels_df, data, model, device="cpu"):
-    from src.train import get_gnn_predictions
+def run_hybrid_comparison(G, features_df, labels_df, data, model, device="cpu", gnn_history=None):
+    from src.train import _threshold_sweep, get_gnn_predictions
 
     logger.info("\n" + "=" * 70)
     logger.info("HYBRID MODEL COMPARISON")
@@ -288,7 +342,12 @@ def run_hybrid_comparison(G, features_df, labels_df, data, model, device="cpu"):
     fraud_scores = labels_df.set_index("node_id")["fraud_score"]
 
     labels_np = data.y.cpu().numpy()
+    train_mask_np = data.train_mask.cpu().numpy()
+    val_mask_np = data.val_mask.cpu().numpy()
     test_mask_np = data.test_mask.cpu().numpy()
+    verify_no_split_overlap(train_mask_np, val_mask_np, test_mask_np, labels_np)
+
+    eval_val_mask_np = val_mask_np & (labels_np != -1)
     eval_mask_np = test_mask_np & (labels_np != -1)
     if eval_mask_np.sum() == 0:
         raise ValueError("No labeled nodes in test split for hybrid comparison")
@@ -319,9 +378,17 @@ def run_hybrid_comparison(G, features_df, labels_df, data, model, device="cpu"):
         "pr_auc": _safe_pr_auc(y_true_test, h_scores_aligned[eval_mask_np]),
     }
 
-    gnn_preds, gnn_probs = get_gnn_predictions(model, data, device)
-    y_pred_gnn = gnn_preds.numpy()[eval_mask_np]
-    gnn_probs_test = gnn_probs.numpy()[eval_mask_np, 1]
+    _, gnn_probs = get_gnn_predictions(model, data, device)
+    gnn_probs_np = gnn_probs.numpy()[:, 1]
+    if gnn_history is not None and "best_threshold" in gnn_history:
+        gnn_thr = float(gnn_history["best_threshold"])
+    elif eval_val_mask_np.any():
+        gnn_thr = float(_threshold_sweep(labels_np[eval_val_mask_np], gnn_probs_np[eval_val_mask_np])["threshold"])
+    else:
+        gnn_thr = 0.5
+
+    gnn_probs_test = gnn_probs_np[eval_mask_np]
+    y_pred_gnn = (gnn_probs_test >= gnn_thr).astype(int)
 
     gnn_metrics = {
         "accuracy": accuracy_score(y_true_test, y_pred_gnn),
@@ -332,9 +399,18 @@ def run_hybrid_comparison(G, features_df, labels_df, data, model, device="cpu"):
         "pr_auc": _safe_pr_auc(y_true_test, gnn_probs_test),
     }
 
-    _, _, strategy_a_metrics, _, _ = strategy_a_feature_augmentation(
-        G, features_df, true_label_series, fraud_scores.to_dict(), device
+    _, _, strategy_a_raw_metrics, _, _ = strategy_a_feature_augmentation(
+        G,
+        features_df,
+        true_label_series,
+        fraud_scores.to_dict(),
+        device,
+        data=data,
     )
+    strategy_a_metrics = {
+        k: strategy_a_raw_metrics[k]
+        for k in ["accuracy", "precision", "recall", "f1", "roc_auc", "pr_auc"]
+    }
 
     best_alpha, best_threshold, strategy_b_metrics, fusion_results = strategy_b_late_fusion(
         gnn_probs,
@@ -342,6 +418,7 @@ def run_hybrid_comparison(G, features_df, labels_df, data, model, device="cpu"):
         data.y.cpu(),
         data.val_mask.cpu(),
         data.test_mask.cpu(),
+        train_mask=data.train_mask.cpu(),
     )
 
     strategy_b_test_metrics = {

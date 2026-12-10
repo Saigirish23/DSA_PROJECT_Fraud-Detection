@@ -103,9 +103,11 @@ class DynamicFraudGraph:
         self.window = int(window_size)
 
         # --- Sliding window bookkeeping (Phase 5) ---
-        # edge_counts tracks duplicate edges; graph topology only changes
-        # when count transitions through 0↔1.
+        # edge_counts tracks duplicate directed edges; pair_counts tracks
+        # unordered node pairs {min(u, v), max(u, v)} so reciprocal edges
+        # (u->v and v->u) share a single undirected edge in adj_sets.
         self.edge_counts = defaultdict(int)
+        self.pair_counts = defaultdict(int)
         self.history = deque()       # deque of (timestamp, u, v, amount)
         self.current_time = None
 
@@ -324,7 +326,13 @@ class DynamicFraudGraph:
             self._init_node_rank(v)
 
             # Incremental clustering — triangle detection: O(min(deg(u), deg(v)))
-            self._add_edge_triangles(u, v)
+            # Only add undirected edge and update triangles when unordered pair
+            # reference count transitions 0 -> 1 (avoids reciprocal double-counting).
+            pair = (u, v) if u <= v else (v, u)
+            pair_prev = self.pair_counts[pair]
+            self.pair_counts[pair] = pair_prev + 1
+            if pair_prev == 0:
+                self._add_edge_triangles(u, v)
 
             # Incremental PageRank — local update: O(k × avg_deg)
             affected = self._collect_affected_nodes(u, v)
@@ -351,7 +359,15 @@ class DynamicFraudGraph:
             self._in_adj[v].discard(u)
 
             # Incremental clustering — triangle removal: O(min(deg(u), deg(v)))
-            self._remove_edge_triangles(u, v)
+            # Only remove undirected edge and decrement triangles when unordered
+            # pair reference count transitions 1 -> 0 (preserves live reverse edge).
+            pair = (u, v) if u <= v else (v, u)
+            pair_count = self.pair_counts.get(pair, 0)
+            if pair_count == 1:
+                del self.pair_counts[pair]
+                self._remove_edge_triangles(u, v)
+            elif pair_count > 1:
+                self.pair_counts[pair] = pair_count - 1
 
             # Degree: O(1)
             if self.out_degree.get(u, 0) > 0:

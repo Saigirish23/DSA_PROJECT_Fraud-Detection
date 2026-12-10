@@ -202,7 +202,7 @@ def main():
     logger.info("PIPELINE COMPLETE!")
     logger.info("=" * 60)
     logger.info("View outputs in:")
-    logger.info("  - %s (Data & Labels)", config.PROCESSED_DATA_DIR)
+    logger.info("  - %s (Data & Split Labels: %s, %s)", config.PROCESSED_DATA_DIR, os.path.basename(config.GROUND_TRUTH_LABELS_PATH), os.path.basename(config.HEURISTIC_LABELS_PATH))
     logger.info("  - %s (Plots & Visualizations)", config.PLOTS_DIR)
     logger.info("  - %s (Metrics & Results)", config.RESULTS_DIR)
     logger.info("  - %s (Trained Models)", config.MODELS_DIR)

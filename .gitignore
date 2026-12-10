@@ -48,3 +48,21 @@ Thumbs.db
 # Jupyter
 .ipynb_checkpoints/
 *.ipynb
+
+# Nested raw datasets (prevents GitHub 100MB push rejection)
+data/raw/**/*.csv
+data/raw/bitcoin/
+
+# Test & benchmark caches
+.pytest_cache/
+artifacts/seed_cache/
+
+# Keep personal interview prep PDFs private
+*interview_guide*.pdf
+
+# Nested raw datasets & caches
+data/raw/bitcoin/
+data/raw/**/*.csv
+.pytest_cache/
+artifacts/seed_cache/
+*interview_guide*.pdf

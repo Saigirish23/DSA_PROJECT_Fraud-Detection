@@ -1,4 +1,5 @@
 
+import inspect
 import os
 import sys
 
@@ -63,6 +64,13 @@ def _build_model(model_type, num_features, hidden, dropout):
     if model_type == "ellipticgnn":
         return EllipticGNN(num_features=num_features, hidden=hidden, dropout=dropout)
     raise ValueError(f"Unsupported model_type: {model_type}")
+
+
+def _forward_model(model, x, edge_index, edge_attr=None):
+    params = inspect.signature(model.forward).parameters
+    if "edge_attr" in params:
+        return model(x, edge_index, edge_attr=edge_attr)
+    return model(x, edge_index)
 
 
 def _compute_class_alpha(y_train, device):
@@ -130,7 +138,7 @@ def train_stage(
         model.train()
         optimizer.zero_grad()
 
-        logits = model(data.x, data.edge_index, edge_attr=edge_attr)
+        logits = _forward_model(model, data.x, data.edge_index, edge_attr=edge_attr)
         loss = loss_fn(logits[train_mask], data.y[train_mask])
         raw_ce_loss = F.cross_entropy(logits[train_mask], data.y[train_mask])
         loss.backward()
@@ -140,7 +148,7 @@ def train_stage(
 
         model.eval()
         with torch.no_grad():
-            logits_eval = model(data.x, data.edge_index, edge_attr=edge_attr)
+            logits_eval = _forward_model(model, data.x, data.edge_index, edge_attr=edge_attr)
             probs = torch.softmax(logits_eval, dim=1)[:, 1]
 
             y_val = data.y[val_mask].detach().cpu().numpy()
@@ -178,7 +186,7 @@ def train_stage(
     model.load_state_dict(best_weights)
     model.eval()
     with torch.no_grad():
-        logits_test = model(data.x, data.edge_index, edge_attr=edge_attr)
+        logits_test = _forward_model(model, data.x, data.edge_index, edge_attr=edge_attr)
         probs_test = torch.softmax(logits_test, dim=1)[:, 1]
 
         y_test = data.y[test_mask].detach().cpu().numpy()
@@ -206,7 +214,7 @@ def sweep_threshold(model, data, device, thresholds=None):
     edge_attr = getattr(data, "edge_attr", None)
 
     with torch.no_grad():
-        logits = model(data.x, data.edge_index, edge_attr=edge_attr)
+        logits = _forward_model(model, data.x, data.edge_index, edge_attr=edge_attr)
         probs = torch.softmax(logits, dim=1)[:, 1]
 
     val_mask = (data.val_mask & (data.y >= 0)).detach().cpu().numpy()

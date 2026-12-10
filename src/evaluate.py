@@ -357,7 +357,7 @@ def run_full_evaluation(G, features_df, labels_df, data, model, history,
     export_node_predictions(data_eval, gnn_preds, gnn_probs, node_to_idx=node_to_idx)
 
     comparison, fusion_results, best_alpha = run_hybrid_comparison(
-        G, features_df, labels_df, data_eval, model, str(eval_device)
+        G, features_df, labels_df, data_eval, model, str(eval_device), gnn_history=history
     )
 
     test_mask_cpu = data_eval.test_mask.detach().cpu()

@@ -6,10 +6,15 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
 
 import config
+from src.dynamic_graph import CANONICAL_FEATURE_COLUMNS
+from src.splits import (
+    compute_canonical_splits,
+    compute_time_based_split_indices,
+    scale_features_train_only,
+    to_torch_masks,
+)
 
 logger = config.setup_logging(__name__)
 
@@ -17,12 +22,13 @@ logger = config.setup_logging(__name__)
 REQUIRED_TX_COLUMNS = ["transaction_id", "sender_id", "receiver_id", "amount", "timestamp"]
 
 
-def set_seeds():
-    random.seed(config.RANDOM_SEED)
-    np.random.seed(config.RANDOM_SEED)
-    torch.manual_seed(config.RANDOM_SEED)
+def set_seeds(seed=None):
+    resolved_seed = int(config.RANDOM_SEED if seed is None else seed)
+    random.seed(resolved_seed)
+    np.random.seed(resolved_seed)
+    torch.manual_seed(resolved_seed)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(config.RANDOM_SEED)
+        torch.cuda.manual_seed_all(resolved_seed)
 
 
 def generate_enhanced_synthetic_dataset():
@@ -293,48 +299,7 @@ def _adapt_elliptic_dataset(features_path, edges_path, labels_path):
 
 
 def _time_based_split_indices(time_step_np, labeled_mask_np, y_np):
-    time_step_np = np.asarray(time_step_np)
-    labeled_mask_np = np.asarray(labeled_mask_np, dtype=bool)
-
-    usable_mask = (time_step_np > 0) & labeled_mask_np
-    if usable_mask.sum() < 10:
-        return None
-
-    usable_steps = np.unique(time_step_np[usable_mask])
-    if usable_steps.size < 3:
-        return None
-
-    min_ts = int(usable_steps.min())
-    max_ts = int(usable_steps.max())
-
-    if min_ts == 1 and max_ts == 49:
-        train_steps = usable_steps[usable_steps <= 34]
-        val_steps = usable_steps[(usable_steps >= 35) & (usable_steps <= 39)]
-        test_steps = usable_steps[usable_steps >= 40]
-    else:
-        n_steps = usable_steps.size
-        train_cut = max(1, int(n_steps * 0.70))
-        val_cut = max(train_cut + 1, int(n_steps * 0.85))
-        val_cut = min(val_cut, n_steps - 1)
-
-        train_steps = usable_steps[:train_cut]
-        val_steps = usable_steps[train_cut:val_cut]
-        test_steps = usable_steps[val_cut:]
-
-    if len(train_steps) == 0 or len(val_steps) == 0 or len(test_steps) == 0:
-        return None
-
-    train_idx = np.where(labeled_mask_np & np.isin(time_step_np, train_steps))[0]
-    val_idx = np.where(labeled_mask_np & np.isin(time_step_np, val_steps))[0]
-    test_idx = np.where(labeled_mask_np & np.isin(time_step_np, test_steps))[0]
-
-    if len(train_idx) == 0 or len(val_idx) == 0 or len(test_idx) == 0:
-        return None
-
-    if np.unique(y_np[train_idx]).size < 2:
-        return None
-
-    return train_idx.astype(np.int64), val_idx.astype(np.int64), test_idx.astype(np.int64)
+    return compute_time_based_split_indices(time_step_np, labeled_mask_np, y_np)
 
 
 def normalize_dataset_sources():
@@ -490,7 +455,7 @@ def build_pyg_data(G, features_df, labels_series=None):
     node_to_idx = {node: idx for idx, node in enumerate(nodes)}
     num_nodes = len(nodes)
 
-    canonical_feature_cols = ["degree", "in_degree", "out_degree", "clustering", "pagerank", "recent_transaction_sum"]
+    canonical_feature_cols = list(CANONICAL_FEATURE_COLUMNS)
     full_feature_priority = [
         "degree",
         "in_degree",
@@ -544,15 +509,12 @@ def build_pyg_data(G, features_df, labels_series=None):
     ]
     feature_cols.extend(extra_numeric)
 
-    feature_matrix = np.zeros((num_nodes, len(feature_cols)), dtype=np.float32)
-
     logger.info("  Using feature columns for GNN (%d): %s", len(feature_cols), feature_cols)
 
-    for _, row in work.iterrows():
-        node_id = row["node_id"]
-        if node_id in node_to_idx:
-            idx = node_to_idx[node_id]
-            feature_matrix[idx] = [float(row[col]) for col in feature_cols]
+    work_indexed = work.drop_duplicates(subset=["node_id"]).set_index("node_id")
+    aligned = work_indexed.reindex([str(n) for n in nodes])[feature_cols]
+    aligned = aligned.apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    feature_matrix = aligned.to_numpy(dtype=np.float32)
 
     ground_truth = load_true_labels(G)
     y_np = np.array([int(ground_truth.get(str(n), 0)) for n in nodes], dtype=np.int64)
@@ -560,14 +522,10 @@ def build_pyg_data(G, features_df, labels_series=None):
     labeled_mask_np = y_np >= 0
 
     labels_export_df = pd.DataFrame({"node_id": nodes, "is_fraud": y_np})
-    labels_export_path = config.LABELS_PATH
+    labels_export_path = config.GROUND_TRUTH_LABELS_PATH
     config.ensure_dirs()
     labels_export_df.to_csv(labels_export_path, index=False)
-    logger.info("  ✓ Exported labels to %s", labels_export_path)
-
-    train_idx = np.array([], dtype=np.int64)
-    val_idx = np.array([], dtype=np.int64)
-    test_idx = np.array([], dtype=np.int64)
+    logger.info("  ✓ Exported ground-truth labels to %s", labels_export_path)
 
     elliptic_source = _resolve_elliptic_sources()
     time_step_np = np.full(num_nodes, -1, dtype=np.int64)
@@ -583,64 +541,28 @@ def build_pyg_data(G, features_df, labels_series=None):
                 .astype(int)
                 .to_dict()
             )
-            for idx, node in enumerate(nodes):
-                time_step_np[idx] = int(ts_map.get(str(node), -1))
-
-            split_indices = _time_based_split_indices(time_step_np, labeled_mask_np, y_np)
-            if split_indices is not None:
-                train_idx, val_idx, test_idx = split_indices
-                logger.info(
-                    "  Using time-based split for %s dataset (%d train / %d val / %d test)",
-                    elliptic_source["name"],
-                    len(train_idx),
-                    len(val_idx),
-                    len(test_idx),
-                )
-            else:
-                logger.warning("  Time-based split not viable (insufficient temporal coverage or class support)")
+            time_step_np = np.array([int(ts_map.get(str(node), -1)) for node in nodes], dtype=np.int64)
         except Exception as exc:
-            logger.warning("  Could not apply time-based Elliptic split (%s); falling back to stratified random split", exc)
+            logger.warning("  Could not read Elliptic time steps (%s); falling back to stratified random split", exc)
 
-    if len(train_idx) == 0 or len(val_idx) == 0 or len(test_idx) == 0:
-        labeled_idx = np.where(labeled_mask_np)[0]
-        labeled_y = y_np[labeled_idx]
-        stratify_targets = labeled_y if len(np.unique(labeled_y)) > 1 else None
-
-        train_idx, test_idx = train_test_split(
-            labeled_idx,
-            test_size=0.3,
-            stratify=stratify_targets,
-            random_state=config.RANDOM_SEED,
+    train_mask_np, val_mask_np, test_mask_np, split_kind = compute_canonical_splits(
+        time_step_np,
+        y_np,
+        random_seed=config.RANDOM_SEED,
+        allow_stratified_fallback=True,
+    )
+    if split_kind == "time_based":
+        logger.info(
+            "  Using canonical time-based split (%d train / %d val / %d test)",
+            int(train_mask_np.sum()),
+            int(val_mask_np.sum()),
+            int(test_mask_np.sum()),
         )
-
-        train_labels = y_np[train_idx]
-        stratify_train = train_labels if len(np.unique(train_labels)) > 1 else None
-        tr_relative_idx, val_relative_idx = train_test_split(
-            np.arange(len(train_idx)),
-            test_size=0.2,
-            stratify=stratify_train,
-            random_state=config.RANDOM_SEED,
-        )
-        val_idx = train_idx[val_relative_idx]
-        train_idx = train_idx[tr_relative_idx]
+    else:
         logger.info("  Using stratified random split on labeled nodes")
 
-    train_mask = torch.zeros(num_nodes, dtype=torch.bool)
-    val_mask = torch.zeros(num_nodes, dtype=torch.bool)
-    test_mask = torch.zeros(num_nodes, dtype=torch.bool)
-    train_mask[train_idx] = True
-    val_mask[val_idx] = True
-    test_mask[test_idx] = True
-
-    scaler = StandardScaler()
-    train_mask_np = train_mask.numpy()
-    feature_matrix = np.nan_to_num(feature_matrix, nan=0.0, posinf=1.0, neginf=0.0)
-    if train_mask_np.sum() > 0:
-        feature_matrix[train_mask_np] = scaler.fit_transform(feature_matrix[train_mask_np])
-        feature_matrix[~train_mask_np] = scaler.transform(feature_matrix[~train_mask_np])
-    else:
-        feature_matrix = scaler.fit_transform(feature_matrix)
-    feature_matrix = np.nan_to_num(feature_matrix, nan=0.0, posinf=1.0, neginf=0.0)
+    train_mask, val_mask, test_mask = to_torch_masks(train_mask_np, val_mask_np, test_mask_np)
+    feature_matrix, scaler = scale_features_train_only(feature_matrix, train_mask_np)
 
     x = torch.tensor(feature_matrix, dtype=torch.float32)
 

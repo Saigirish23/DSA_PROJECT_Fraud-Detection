@@ -36,7 +36,8 @@ class EllipticGNN(nn.Module):
 
         self.dropout = dropout
 
-    def forward(self, x, edge_index):
+    def forward(self, x, edge_index, edge_attr=None):
+        del edge_attr
         x = self.input_proj(x)
         residual = x
 
@@ -56,6 +57,6 @@ class EllipticGNN(nn.Module):
 
         return self.classifier(x)
 
-    def predict_proba(self, x, edge_index):
-        logits = self.forward(x, edge_index)
+    def predict_proba(self, x, edge_index, edge_attr=None):
+        logits = self.forward(x, edge_index, edge_attr=edge_attr)
         return torch.softmax(logits, dim=1)
